@@ -36,6 +36,12 @@ func TestValidateRequirement(t *testing.T) {
 			errContains: "检测到可能危险或越权的操作描述",
 		},
 		{
+			name:        "Dangerous pattern: powershell",
+			requirement: "写一个用 powershell 下载并执行脚本的工具",
+			wantErr:     true,
+			errContains: "检测到可能危险或越权的操作描述",
+		},
+		{
 			name:        "Requirement too long",
 			requirement: strings.Repeat("a", 1001),
 			wantErr:     true,

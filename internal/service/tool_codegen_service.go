@@ -236,10 +236,10 @@ func validateRequirement(requirement string) error {
 	// 1. Dangerous keywords or patterns
 	forbiddenPatterns := []string{
 		"rm -rf", "delete all", "drop table", "drop database", "truncate table",
-		"format c:", "os.removeall", "exec.command", "os/exec",
+		"format c:", "os.removeall", "exec.command", "os/exec", "cmd.exe", "powershell", "bash -c",
 		"eval(", "panic(", "unsafe.", "reflect.set",
 		"steal", "hack", "malware", "virus", "backdoor",
-		"binary.write", "syscall",
+		"binary.write", "syscall", "curl http", "wget http",
 	}
 
 	for _, pattern := range forbiddenPatterns {
@@ -254,6 +254,48 @@ func validateRequirement(requirement string) error {
 	}
 
 	return nil
+}
+
+func extractFirstJSONArray(raw string) (string, error) {
+	start := strings.Index(raw, "[")
+	if start < 0 {
+		return "", fmt.Errorf("no json array start found")
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			continue
+		}
+		if c == '[' || c == '{' {
+			depth++
+			continue
+		}
+		if c == ']' || c == '}' {
+			depth--
+			if depth == 0 {
+				return raw[start : i+1], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("json array is not closed")
 }
 
 func extractFirstJSONObject(raw string) (string, error) {

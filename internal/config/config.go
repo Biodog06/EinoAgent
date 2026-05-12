@@ -25,6 +25,8 @@ type Config struct {
 	AI            AIConfig            `mapstructure:"ai"`
 	Rerank        RerankConfig        `mapstructure:"rerank"`
 	Segmenter     SegmenterConfig     `mapstructure:"segmenter"` // 新增：分词器配置
+	Memory        MemoryConfig        `mapstructure:"memory"`
+	Context       ContextConfig       `mapstructure:"context"`
 }
 
 // ServerConfig 存储服务器相关的配置。
@@ -157,6 +159,39 @@ type AIPromptConfig struct {
 type SegmenterConfig struct {
 	Enabled bool   `mapstructure:"enabled"` // 是否启用分词器
 	Dict    string `mapstructure:"dict"`    // 自定义词典路径（可选）
+}
+
+// MemoryConfig 用户长期记忆模块配置。
+type MemoryConfig struct {
+	Enabled             bool                   `mapstructure:"enabled"`
+	KafkaTopic          string                 `mapstructure:"kafka_topic"`
+	IdleTimeoutMinutes  int                    `mapstructure:"idle_timeout_minutes"`
+	FullMinTurns        int                    `mapstructure:"full_min_turns"`
+	FullForceTurns      int                    `mapstructure:"full_force_turns"`
+	IncrementalTurns    int                    `mapstructure:"incremental_turns"`
+	IncrementalDays     int                    `mapstructure:"incremental_days"`
+	AuditSampleRate     float64                `mapstructure:"audit_sample_rate"`
+	AuditErrorThreshold float64                `mapstructure:"audit_error_threshold"`
+	RetrieveTopK        int                    `mapstructure:"retrieve_top_k"`
+	RetrieveMinScore    float32                `mapstructure:"retrieve_min_score"`
+	TriggerIntervalSec  int                    `mapstructure:"trigger_interval_sec"`
+	Models              MemoryModelGroupConfig `mapstructure:"models"`
+}
+
+type MemoryModelGroupConfig struct {
+	Full        LLMConfig `mapstructure:"full"`
+	Incremental LLMConfig `mapstructure:"incremental"`
+	Audit       LLMConfig `mapstructure:"audit"`
+}
+
+// ContextConfig 上下文压缩模块配置。
+type ContextConfig struct {
+	Enabled                    bool      `mapstructure:"enabled"`
+	DataDir                    string    `mapstructure:"data_dir"`
+	CompressThresholdTokens    int       `mapstructure:"compress_threshold_tokens"`
+	ToolResultDiskThresholdBytes int     `mapstructure:"tool_result_disk_threshold_bytes"`
+	KeepRecentTurns            int       `mapstructure:"keep_recent_turns"`
+	CompressModel              LLMConfig `mapstructure:"compress_model"`
 }
 
 // Init 初始化配置加载，从指定的路径读取 YAML 文件并解析到 Conf 变量中。

@@ -62,6 +62,16 @@ func (h *ChatHandler) ListTools(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": http.StatusOK, "message": "success", "data": results})
 }
 
+// ListSkills 返回当前可用的所有 skill。
+func (h *ChatHandler) ListSkills(c *gin.Context) {
+	results, err := h.chatService.GetSkills(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": http.StatusInternalServerError, "message": "获取技能列表失败", "data": nil})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"code": http.StatusOK, "message": "success", "data": results})
+}
+
 // Handle 处理一个传入的 WebSocket 连接。
 func (h *ChatHandler) Handle(c *gin.Context) {
 	tokenString := c.Param("token")

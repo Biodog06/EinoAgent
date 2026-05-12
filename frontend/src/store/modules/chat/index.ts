@@ -1,4 +1,5 @@
 import { useWebSocket } from '@vueuse/core';
+import { fetchChatSkills, fetchChatTools } from '@/service/api/chat';
 
 export const useChatStore = defineStore(SetupStoreId.Chat, () => {
   const conversationId = ref<string>('');
@@ -6,7 +7,9 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
 
   const list = ref<Api.Chat.Message[]>([]);
   const tools = ref<any[]>([]);
+  const skills = ref<any[]>([]);
   const loadingTools = ref(false);
+  const loadingSkills = ref(false);
 
   async function fetchTools() {
     loadingTools.value = true;
@@ -15,6 +18,15 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
       tools.value = data || [];
     }
     loadingTools.value = false;
+  }
+
+  async function fetchSkills() {
+    loadingSkills.value = true;
+    const { data, error } = await fetchChatSkills();
+    if (!error) {
+      skills.value = data || [];
+    }
+    loadingSkills.value = false;
   }
 
   const store = useAuthStore();
@@ -36,8 +48,11 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
     conversationId,
     list,
     tools,
+    skills,
     loadingTools,
+    loadingSkills,
     fetchTools,
+    fetchSkills,
     wsStatus,
     wsData,
     wsSend,

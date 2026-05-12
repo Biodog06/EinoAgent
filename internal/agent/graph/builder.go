@@ -16,8 +16,14 @@ import (
 
 // AgentConfig 包含了初始化智能体图层所需的依赖配置
 type AgentConfig struct {
-	LLMClient llm.Client
-	Tools     []tool.InvokableTool
+	LLMClient          llm.Client
+	Tools              []tool.InvokableTool
+	ToolResultInterceptor ToolResultInterceptor // 可选，nil 时跳过拦截
+}
+
+// ToolResultInterceptor 定义工具结果拦截接口（由 service 层实现，避免包循环）。
+type ToolResultInterceptor interface {
+	InterceptToolResults(ctx context.Context, userID uint, msgs []*schema.Message) []*schema.Message
 }
 
 // InterceptorHandler 定义了外部传入处理消息流块的回调
@@ -98,6 +104,10 @@ func CompileAgentGraph(ctx context.Context, config *AgentConfig, streamHandler I
 		toolMessages, err := toolsNode.Invoke(ctx, lastMsg)
 		if err != nil {
 			return nil, fmt.Errorf("tools execution failed: %w", err)
+		}
+		// 拦截大工具结果：落盘 + 替换为摘要引用
+		if config.ToolResultInterceptor != nil && ragState.User != nil {
+			toolMessages = config.ToolResultInterceptor.InterceptToolResults(ctx, ragState.User.ID, toolMessages)
 		}
 		ragState.Messages = append(ragState.Messages, toolMessages...)
 		return ragState, nil

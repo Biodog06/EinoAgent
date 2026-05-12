@@ -77,3 +77,60 @@ FROM users WHERE username = 'testuser';
 
 UPDATE users SET org_tags = 'PRIVATE_admin', primary_org = 'PRIVATE_admin' WHERE username = 'admin';
 UPDATE users SET org_tags = 'PRIVATE_testuser', primary_org = 'PRIVATE_testuser' WHERE username = 'testuser';
+
+
+-- ============================
+-- 长期记忆相关表
+-- ============================
+
+CREATE TABLE conversation_messages (
+                                       id          BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+                                       user_id     BIGINT NOT NULL COMMENT '用户ID',
+                                       role        VARCHAR(16) NOT NULL COMMENT 'user / assistant',
+                                       content     MEDIUMTEXT NOT NULL COMMENT '消息内容',
+                                       turn_index  INT NOT NULL COMMENT '消息序号，单用户内单调递增',
+                                       created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                                       UNIQUE KEY uk_user_turn (user_id, turn_index),
+                                       INDEX idx_user_created (user_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='聊天消息持久化（记忆生成素材）';
+
+CREATE TABLE user_memories (
+                               id            BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+                               user_id       BIGINT NOT NULL COMMENT '用户ID',
+                               category      VARCHAR(32) NOT NULL COMMENT 'profile/preference/fact/feedback',
+                               content       TEXT NOT NULL COMMENT '记忆内容',
+                               source_range  VARCHAR(64) DEFAULT NULL COMMENT '素材范围，如 turn:120-170',
+                               confidence    FLOAT DEFAULT 1.0 COMMENT '小模型自评置信度',
+                               audited       TINYINT DEFAULT 0 COMMENT '0未审 1已审通过 2审核改写',
+                               version       INT DEFAULT 1 COMMENT '版本号，每次更新+1',
+                               created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                               updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                               INDEX idx_user_category (user_id, category)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户长期记忆主表';
+
+CREATE TABLE user_memory_state (
+                                   user_id                BIGINT PRIMARY KEY COMMENT '用户ID',
+                                   turn_count             INT DEFAULT 0 COMMENT '自上次记忆生成以来的累计轮数',
+                                   last_full_at           TIMESTAMP NULL DEFAULT NULL COMMENT '上次全量生成时间',
+                                   last_incr_at           TIMESTAMP NULL DEFAULT NULL COMMENT '上次增量生成时间',
+                                   last_active_at         TIMESTAMP NULL DEFAULT NULL COMMENT '最近一次有消息',
+                                   full_done              TINYINT DEFAULT 0 COMMENT '是否已完成首次全量',
+                                   pending_task_batch_id  VARCHAR(64) DEFAULT NULL COMMENT '当前进行中的任务ID，用作单进程去重锁'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户记忆生成状态';
+
+CREATE TABLE context_blocks (
+    id             BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+    user_id        BIGINT NOT NULL COMMENT '用户ID',
+    block_id       INT NOT NULL COMMENT '用户内单调递增块编号',
+    type           VARCHAR(32) NOT NULL COMMENT 'user_message/assistant_message/tool_call/tool_result',
+    state          VARCHAR(16) NOT NULL DEFAULT 'active' COMMENT 'active/compressed/deleted',
+    token_estimate INT DEFAULT 0 COMMENT '粗估 token 数',
+    content_path   VARCHAR(255) COMMENT '磁盘文件路径',
+    summary        TEXT COMMENT '压缩摘要',
+    tool_name      VARCHAR(64) COMMENT '工具名称（tool_result 时有值）',
+    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    UNIQUE KEY uk_user_block (user_id, block_id),
+    INDEX idx_user_state (user_id, state)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='上下文块元数据';
+

@@ -27,22 +27,37 @@ import (
 type ChatService interface {
 	StreamResponse(ctx context.Context, query string, user *model.User, ws *websocket.Conn, shouldStop func() bool) error
 	GetTools(ctx context.Context) ([]model.ToolDTO, error)
+	GetSkills(ctx context.Context) ([]model.SkillDTO, error)
 }
 
 type chatService struct {
-	searchService    SearchService
-	llmClient        llm.Client
-	conversationRepo repository.ConversationRepository
-	cacheService     ContentCacheService // Added
+	searchService           SearchService
+	llmClient               llm.Client
+	conversationRepo        repository.ConversationRepository
+	conversationMessageRepo repository.ConversationMessageRepository
+	memoryService           MemoryService
+	contextService          ContextService
+	cacheService            ContentCacheService // Added
 }
 
 // NewChatService 创建一个新的 ChatService 实例。
-func NewChatService(searchService SearchService, llmClient llm.Client, conversationRepo repository.ConversationRepository, cacheService ContentCacheService) ChatService {
+func NewChatService(
+	searchService SearchService,
+	llmClient llm.Client,
+	conversationRepo repository.ConversationRepository,
+	conversationMessageRepo repository.ConversationMessageRepository,
+	memoryService MemoryService,
+	contextService ContextService,
+	cacheService ContentCacheService,
+) ChatService {
 	return &chatService{
-		searchService:    searchService,
-		llmClient:        llmClient,
-		conversationRepo: conversationRepo,
-		cacheService:     cacheService,
+		searchService:           searchService,
+		llmClient:               llmClient,
+		conversationRepo:        conversationRepo,
+		conversationMessageRepo: conversationMessageRepo,
+		memoryService:           memoryService,
+		contextService:          contextService,
+		cacheService:            cacheService,
 	}
 }
 
@@ -53,6 +68,20 @@ func (s *chatService) StreamResponse(ctx context.Context, query string, user *mo
 	if err != nil {
 		log.Errorf("Failed to load conversation history: %v", err)
 		history = []model.ChatMessage{}
+	}
+
+	// 0.1 检索用户长期记忆（best-effort，失败不中断主流程）
+	var memSnippets []string
+	if s.memoryService != nil {
+		topK := config.Conf.Memory.RetrieveTopK
+		if topK <= 0 {
+			topK = 5
+		}
+		if snippets, err := s.memoryService.RetrieveRelevant(ctx, user.ID, query, topK); err != nil {
+			log.Errorf("RetrieveRelevant failed: %v", err)
+		} else {
+			memSnippets = snippets
+		}
 	}
 
 	// 拦截 websocket writer 以捕获完整答案，并包装为 JSON 分块
@@ -67,11 +96,22 @@ func (s *chatService) StreamResponse(ctx context.Context, query string, user *mo
 		return nil
 	}
 
+	handled, err = s.tryHandleSkillGeneration(ctx, query, user, history, interceptor)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return nil
+	}
+
+	effectiveQuery := s.resolveSkillInvocation(query)
+
 	// Cache Check 提前拦截（相当于短路）
-	if cachedAnswer, hit := s.cacheService.Get(ctx, query, history); hit {
+	if cachedAnswer, hit := s.cacheService.Get(ctx, effectiveQuery, history); hit {
 		interceptor.WriteMessage(websocket.TextMessage, []byte(cachedAnswer))
 		sendCompletion(ws)
 		s.addMessageToConversation(context.Background(), user.ID, query, cachedAnswer)
+		s.persistTurn(context.Background(), user.ID, query, cachedAnswer)
 		return nil
 	}
 
@@ -79,8 +119,8 @@ func (s *chatService) StreamResponse(ctx context.Context, query string, user *mo
 
 	// ============== EINO GRAPH ORCHESTRATION ==============
 	// 提前将历史记录组装为初始 messages
-	systemMsgText := s.buildSystemMessage("")
-	initialMsgs := s.composeMessages(systemMsgText, history, query)
+	systemMsgText := s.buildSystemMessage("", memSnippets)
+	initialMsgs := s.composeMessages(systemMsgText, history, effectiveQuery)
 	var einoMsgs []*schema.Message
 	for _, m := range initialMsgs {
 		if m.Role == "user" {
@@ -130,9 +170,14 @@ func (s *chatService) StreamResponse(ctx context.Context, query string, user *mo
 	allTools = append(allTools, generated.GetGeneratedTools()...)
 
 	// 编译并初始化 Workflow
+	var toolInterceptor graph.ToolResultInterceptor
+	if s.contextService != nil {
+		toolInterceptor = s.contextService
+	}
 	workflow, err := graph.CompileAgentGraph(ctx, &graph.AgentConfig{
-		LLMClient: s.llmClient,
-		Tools:     allTools,
+		LLMClient:             s.llmClient,
+		Tools:                 allTools,
+		ToolResultInterceptor: toolInterceptor,
 	}, func(chunk string) {
 		interceptor.WriteMessage(websocket.TextMessage, []byte(chunk))
 	})
@@ -158,7 +203,34 @@ func (s *chatService) StreamResponse(ctx context.Context, query string, user *mo
 		if err != nil {
 			log.Errorf("Failed to save conversation history: %v", err)
 		}
+		s.persistTurn(bgCtx, user.ID, query, fullAnswer)
 		s.cacheService.Set(bgCtx, query, history, fullAnswer)
+
+		// 上下文视图：追加用户消息 + 助手消息，超阈值异步压缩
+		if s.contextService != nil {
+			if _, err := s.contextService.AppendBlock(bgCtx, user.ID, model.BlockTypeUserMessage, query, ""); err != nil {
+				log.Errorf("AppendBlock user failed: %v", err)
+			}
+			if _, err := s.contextService.AppendBlock(bgCtx, user.ID, model.BlockTypeAssistantMessage, fullAnswer, ""); err != nil {
+				log.Errorf("AppendBlock assistant failed: %v", err)
+			}
+			go func() {
+				view, _ := s.contextService.LoadView(bgCtx, user.ID)
+				// 把 []ChatMessage 转成 []ViewBlock 来算 token（LoadView 已经过滤了 deleted）
+				// 直接用 contextService.TotalTokens 需要 ViewBlock，这里用字符估算代替
+				totalTokens := 0
+				for _, m := range view {
+					totalTokens += len([]rune(m.Content)) / 2
+				}
+				threshold := config.Conf.Context.CompressThresholdTokens
+				if threshold <= 0 {
+					threshold = 6000
+				}
+				if totalTokens > threshold {
+					s.contextService.Compress(bgCtx, user.ID)
+				}
+			}()
+		}
 	}
 
 	return nil
@@ -246,7 +318,7 @@ func (s *chatService) buildContextText(searchResults []model.SearchResponseDTO) 
 	return contextBuilder.String()
 }
 
-func (s *chatService) buildSystemMessage(contextText string) string {
+func (s *chatService) buildSystemMessage(contextText string, memSnippets []string) string {
 	// 从配置读取规则与包裹符
 	// 优先使用 ai.prompt；若缺失则回退 llm.prompt
 	rules := config.Conf.AI.Prompt.Rules
@@ -272,6 +344,15 @@ func (s *chatService) buildSystemMessage(contextText string) string {
 		sys.WriteString(rules)
 		sys.WriteString("\n\n")
 	}
+	if len(memSnippets) > 0 {
+		sys.WriteString("<<USER_MEMORY>>\n")
+		for _, snippet := range memSnippets {
+			sys.WriteString("- ")
+			sys.WriteString(snippet)
+			sys.WriteString("\n")
+		}
+		sys.WriteString("<<END>>\n\n")
+	}
 	sys.WriteString(refStart)
 	sys.WriteString("\n")
 	if contextText != "" {
@@ -292,6 +373,16 @@ func (s *chatService) buildSystemMessage(contextText string) string {
 }
 
 func (s *chatService) loadHistory(ctx context.Context, userID uint) ([]model.ChatMessage, error) {
+	// 优先从上下文视图加载（token 感知的压缩历史）
+	if s.contextService != nil {
+		msgs, err := s.contextService.LoadView(ctx, userID)
+		if err != nil {
+			log.Errorf("LoadView failed, fallback to Redis: %v", err)
+		} else if msgs != nil {
+			return msgs, nil
+		}
+	}
+	// fallback: Redis 20 条历史
 	convID, err := s.conversationRepo.GetOrCreateConversationID(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -334,6 +425,21 @@ func (s *chatService) addMessageToConversation(ctx context.Context, userID uint,
 	})
 
 	return s.conversationRepo.UpdateConversationHistory(ctx, conversationID, history)
+}
+
+func (s *chatService) persistTurn(ctx context.Context, userID uint, question, answer string) {
+	if s.conversationMessageRepo == nil {
+		return
+	}
+	if _, err := s.conversationMessageRepo.AppendTurn(ctx, userID, question, answer); err != nil {
+		log.Errorf("Failed to persist conversation turn for user %d: %v", userID, err)
+		return
+	}
+	if s.memoryService != nil {
+		if err := s.memoryService.OnTurnAppended(ctx, userID); err != nil {
+			log.Errorf("memoryService.OnTurnAppended failed for user %d: %v", userID, err)
+		}
+	}
 }
 
 // wsWriterInterceptor 是对 websocket.Conn 的封装，用于捕获写入的消息。
@@ -423,4 +529,9 @@ Standalone Question:`, historyText.String(), originalQuery)
 		return "", err
 	}
 	return strings.TrimSpace(rewritten), nil
+}
+
+// GetSkills 返回所有已生成 skill 的列表。
+func (s *chatService) GetSkills(_ context.Context) ([]model.SkillDTO, error) {
+	return listSavedSkills()
 }

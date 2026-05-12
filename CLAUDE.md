@@ -2,50 +2,36 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Project Overview
+## Project scope
 
-PaiSmart (派聪明) is an enterprise-level AI knowledge base management system using RAG (Retrieval Augmented Generation) technology. This is the **Go backend implementation** of the system, which also includes a Vue 3 frontend and a homepage.
+PaiSmart-Go is the Go backend for a RAG knowledge-base system. The repository also contains a Vue 3 frontend in `frontend/` and deployment assets in `deployments/`.
 
-**Core Architecture:**
-- Backend: Go (this repository)
-- Frontend: Vue 3 + TypeScript (in `frontend/` directory)
-- Homepage: Static site (in `homepage/` directory)
-
-**Technology Stack:**
-- **Framework:** Gin (HTTP), WebSocket (real-time communication)
-- **Databases:** MySQL (metadata), Redis (caching), Elasticsearch 8.10.0 (vector search)
-- **Message Queue:** Kafka (async document processing)
-- **Object Storage:** MinIO (file storage)
-- **Document Processing:** Apache Tika (text extraction)
-- **AI Services:** DeepSeek/Ollama (LLM), Alibaba DashScope (embeddings)
-- **Security:** JWT authentication, role-based authorization
-
-## Common Commands
+## Development commands
 
 ### Backend (Go)
 
 ```bash
-# Build the application
-go build -o bin/server cmd/server/main.go
-
-# Run the server directly
+# run backend
 go run cmd/server/main.go
 
-# Run tests (if tests exist)
+# build backend binary
+go build -o bin/server cmd/server/main.go
+
+# run all backend tests
 go test ./...
 
-# Run tests for a specific package
+# run tests for one package
 go test ./internal/service/...
 
-# Update dependencies
-go mod tidy
-go mod download
+# run a single test function
+go test ./internal/service/... -run TestName
 
-# Format code
+# format code
 go fmt ./...
 
-# Lint (requires golangci-lint)
-golangci-lint run
+# manage dependencies
+go mod tidy
+go mod download
 ```
 
 ### Frontend (Vue 3)
@@ -53,239 +39,105 @@ golangci-lint run
 ```bash
 cd frontend
 
-# Install dependencies
+# install deps
 pnpm install
 
-# Development server (test mode)
+# dev server (test mode)
 pnpm run dev
 
-# Development server (prod mode)
+# dev server (prod mode)
 pnpm run dev:prod
 
-# Build for production
+# build
 pnpm run build
-
-# Build for test environment
 pnpm run build:test
 
-# Type checking
+# checks
 pnpm run typecheck
-
-# Lint and fix
 pnpm run lint
-
-# Preview production build
-pnpm run preview
 ```
 
-### Docker & Infrastructure
+### Infrastructure
 
 ```bash
-# Start all services (MySQL, Redis, Kafka, Elasticsearch, MinIO, Tika)
 cd deployments
+
+# start all dependencies
 docker-compose up -d
 
-# Stop all services
+# stop all dependencies
 docker-compose down
 
-# View logs
-docker-compose logs -f [service_name]
-
-# Rebuild and restart a specific service
-docker-compose up -d --build [service_name]
+# inspect service logs
+docker-compose logs -f <service_name>
 ```
 
-## Project Structure
+## Runtime architecture (big picture)
 
-### Backend Structure (Go)
+### 1) Composition root and dependency graph
 
-```
-pai-smart-go/
-├── cmd/server/main.go          # Application entry point, dependency injection
-├── configs/config.yaml         # Configuration file (NOT committed with secrets)
-├── internal/                   # Internal application code
-│   ├── config/                 # Config loading (Viper)
-│   ├── handler/                # HTTP/WebSocket handlers (Gin controllers)
-│   ├── middleware/             # Auth, logging, admin authorization
-│   ├── model/                  # Domain models and database entities
-│   ├── pipeline/               # Document processing pipeline (Tika → chunking → embedding → ES)
-│   ├── repository/             # Data access layer (GORM, Redis)
-│   └── service/                # Business logic layer
-├── pkg/                        # Reusable packages
-│   ├── database/               # MySQL, Redis initialization
-│   ├── embedding/              # Embedding client (DashScope)
-│   ├── es/                     # Elasticsearch client
-│   ├── hash/                   # Password hashing (bcrypt)
-│   ├── kafka/                  # Kafka producer/consumer
-│   ├── llm/                    # LLM client (DeepSeek/Ollama)
-│   ├── log/                    # Zap logger
-│   ├── storage/                # MinIO client
-│   ├── tika/                   # Tika document extraction
-│   └── token/                  # JWT token management
-└── docs/ddl.sql                # Database schema
-```
+`cmd/server/main.go` is the composition root. It wires the system in this order:
 
-### Frontend Structure (Vue 3)
+1. Config load (`internal/config` + `configs/config.yaml`)
+2. Infra clients (`pkg/database`, `pkg/storage`, `pkg/es`, `pkg/kafka`)
+3. Repositories (`internal/repository`)
+4. Services (`internal/service`)
+5. Handlers (`internal/handler`)
+6. Route registration + middleware (`internal/middleware`)
+7. Background workers (Kafka consumer + seed import worker)
 
-```
-frontend/
-├── src/
-│   ├── assets/                 # Static assets
-│   ├── components/             # Vue components
-│   ├── layouts/                # Page layouts
-│   ├── router/                 # Vue Router configuration
-│   ├── service/                # API integration
-│   ├── store/                  # Pinia state management
-│   └── views/                  # Page components
-└── packages/                   # Monorepo workspace packages
-```
+When changing behavior, follow this flow before editing:
+handler -> service -> repository/infra.
 
-## Architecture Patterns
+### 2) Asynchronous document ingestion pipeline
 
-### Dependency Injection & Initialization Flow
+The upload path is intentionally split between synchronous API and async processing:
 
-The application follows a layered dependency injection pattern initialized in `cmd/server/main.go`:
+- Upload endpoints accept/check/chunk/merge files.
+- Metadata and upload state are persisted (MySQL + Redis).
+- Merge enqueues a Kafka task (`file-processing`).
+- `internal/pipeline` consumes tasks and runs extraction/chunking/embedding/indexing.
+- Storage and retrieval state spans MinIO, MySQL, and Elasticsearch.
 
-1. **Config** → Load from `configs/config.yaml`
-2. **Infrastructure** → Initialize MySQL, Redis, MinIO, Elasticsearch, Kafka
-3. **Repositories** → Create data access layer instances
-4. **Services** → Inject repositories and clients
-5. **Handlers** → Inject services
-6. **Routes** → Register handlers with Gin router
-7. **Background Workers** → Start Kafka consumer for async processing
+This decoupling is central: upload responsiveness depends on Kafka-backed async processing rather than in-request vectorization.
 
-### RAG Implementation Flow
+### 3) Retrieval and chat flow
 
-**Document Upload & Processing:**
-1. Client uploads file chunks → `UploadHandler`
-2. Chunks stored in MinIO, metadata in MySQL
-3. After merge, Kafka message published to `file-processing` topic
-4. `Processor` consumes message:
-   - Downloads file from MinIO
-   - Extracts text via Tika
-   - Splits text into chunks (500 chars, 50 overlap)
-   - Saves chunks to MySQL (`document_vector` table)
-   - Generates embeddings via DashScope
-   - Indexes to Elasticsearch with vectors
+Retrieval/chat spans multiple modules:
 
-**Query & Chat:**
-1. User sends query via WebSocket → `ChatHandler`
-2. `SearchService` performs hybrid search:
-   - Semantic search (vector similarity in ES)
-   - Keyword search (BM25 in ES)
-   - Respects user permissions (public/org/private)
-3. Top results fed as context to LLM
-4. LLM generates response, streamed back via WebSocket
+- Search service combines embedding-based retrieval and keyword search over Elasticsearch.
+- Optional rerank is applied before final context assembly.
+- Chat service drives LLM streaming responses and conversation persistence.
+- WebSocket endpoints include token-based connection bootstrap (`/api/v1/chat/websocket-token` -> `/chat/:token`).
 
-### Multi-Tenancy & Authorization
+If chat quality changes, inspect search + rerank + prompt/model config together, not in isolation.
 
-**Three-tier access control:**
-- **Public documents:** Accessible to all authenticated users
-- **Organization documents:** Accessible to users in the same `orgTag`
-- **Private documents:** Accessible only to owner (by `userId`)
+### 4) Authorization model
 
-**Middleware chain:**
-- `AuthMiddleware`: Validates JWT, extracts `userId` and `role`
-- `AdminAuthMiddleware`: Enforces `role == "admin"` for admin routes
+Access control is enforced by middleware and reused in query logic:
 
-### Async Processing with Kafka
+- JWT auth middleware attaches user identity.
+- Admin middleware gates admin route group.
+- Document visibility model is public/org/private; retrieval must respect the same visibility constraints.
 
-The system uses Kafka to decouple file upload from heavy processing:
+### 5) Config-driven behavior
 
-- **Producer:** `uploadService.MergeChunks()` publishes `FileProcessingTask` to Kafka
-- **Consumer:** Background goroutine in `main.go` runs `kafka.StartConsumer()`
-- **Processor:** `pipeline.Processor` handles document processing pipeline
+Most runtime behavior is configured in `configs/config.yaml`:
 
-This ensures:
-- Fast upload response times
-- Graceful handling of processing failures
-- Horizontal scalability (multiple consumers)
+- server mode/port
+- MySQL/Redis/Kafka/ES/MinIO/Tika endpoints
+- embedding + rerank + llm settings (model/base_url/threshold/generation)
+- segmenter fallback behavior
 
-## Configuration
+For incidents, verify config assumptions before changing code paths.
 
-**Config file:** `configs/config.yaml`
+## Related repo guidance that was checked
 
-**Critical settings:**
-- `server.port`: HTTP server port (default: 8081)
-- `server.mode`: Gin mode (debug, release, test)
-- `database.mysql.dsn`: MySQL connection string
-- `database.redis.addr/password`: Redis connection
-- `kafka.brokers/topic`: Kafka settings
-- `elasticsearch.addresses/index_name`: ES cluster
-- `minio.*`: Object storage credentials
-- `embedding.*`: Embedding model API (DashScope)
-- `llm.*`: LLM API (DeepSeek/Ollama)
+- Existing `README.md` was incorporated for startup and workflow.
+- No `.cursorrules`, `.cursor/rules/`, or `.github/copilot-instructions.md` files were found in this repository.
 
-**Important:** Never commit real API keys or passwords to the repository. Use environment variables or secure secret management in production.
+## Improvements made over previous CLAUDE.md
 
-## Key Implementation Details
-
-### Chinese Text Processing
-
-The system uses `gojieba` for Chinese word segmentation and Elasticsearch with the `analysis-ik` plugin for Chinese text search. Text chunking respects Unicode rune boundaries to avoid splitting multi-byte characters.
-
-### File Upload with Chunking
-
-Supports large file uploads via:
-1. **Check:** Client sends MD5 → server checks if file exists (instant upload)
-2. **Chunk:** Upload file in chunks (configurable size)
-3. **Merge:** Server merges chunks in MinIO, triggers processing
-
-### WebSocket Authentication
-
-WebSocket connections use a two-step auth:
-1. Client requests temporary token via `/api/v1/chat/websocket-token` (authenticated)
-2. Client connects to `/chat/:token` with the token in URL
-3. Token validated and exchanged for user session
-
-### Graceful Shutdown
-
-The server implements graceful shutdown:
-- Catches `SIGINT`/`SIGTERM` signals
-- 5-second timeout for existing requests
-- Proper cleanup of resources
-
-## Frontend Development Notes
-
-The frontend is a Vue 3 + TypeScript application using:
-- **Naive UI** for components
-- **Pinia** for state management
-- **UnoCSS** for styling
-- **Vite** for building
-- **pnpm** workspace for monorepo structure
-
-Frontend connects to backend via:
-- REST API for data operations
-- WebSocket for real-time chat
-
-API base URL configured in `.env` files (`.env`, `.env.test`, `.env.prod`).
-
-## Testing
-
-Currently, the project does not have extensive test coverage. When adding tests:
-
-- Use Go's built-in testing framework (`*_test.go` files)
-- Mock external dependencies (Kafka, Elasticsearch, LLM APIs)
-- Focus on business logic in `service/` layer
-- Use table-driven tests for multiple scenarios
-
-## Common Gotchas
-
-1. **Elasticsearch index mapping:** The index must be created with proper vector field mapping before first use. Check `pkg/es/client.go` for index creation logic.
-
-2. **Kafka consumer blocking:** The Kafka consumer runs in a background goroutine. Ensure proper context cancellation for graceful shutdown if implementing custom shutdown logic.
-
-3. **MinIO bucket creation:** The bucket must exist before file upload. Docker Compose includes `minio-init` service to create it automatically.
-
-4. **JWT secret:** Use a strong random secret in production. The example in `configs/config.yaml` is for development only.
-
-5. **Embedding dimensions:** The `embedding.dimensions` config must match the model being used (default: 2048 for text-embedding-v4).
-
-6. **Chinese text handling:** Always use `[]rune` instead of byte slicing when working with Chinese text to avoid breaking multi-byte characters.
-
-## Related Resources
-
-- Original Java/Spring Boot version: See main README.md for architecture comparison
-- Tutorial: https://paicoding.com/column/10/1 (Chinese, requires membership)
-- DeepSeek API: https://api.deepseek.com
-- Alibaba DashScope: https://dashscope.aliyuncs.com
+- Added single-package and single-test commands (`go test ... -run TestName`).
+- Made architecture sections explicitly cross-module (composition root, async ingestion, retrieval/chat chain).
+- Removed generic contributor advice and redundant sections to keep the file execution-focused.

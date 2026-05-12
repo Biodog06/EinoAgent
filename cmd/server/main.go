@@ -54,6 +54,10 @@ func main() {
 		log.Errorf("es 初始化失败 %s", err)
 		return
 	}
+	if err := es.CreateUserMemoryIndexIfNotExists(cfg.Embedding.Dimensions); err != nil {
+		log.Errorf("user_memory 索引初始化失败: %s", err)
+		return
+	}
 	kafka.InitProducer(cfg.Kafka)
 
 	// 4. 初始化 Repository
@@ -61,7 +65,13 @@ func main() {
 	orgTagRepo := repository.NewOrgTagRepository(database.DB)
 	uploadRepo := repository.NewUploadRepository(database.DB, database.RDB)
 	conversationRepo := repository.NewConversationRepository(database.RDB)
+	conversationMessageRepo := repository.NewConversationMessageRepository(database.DB)
 	docVectorRepo := repository.NewDocumentVectorRepository(database.DB)
+	userMemoryRepo := repository.NewUserMemoryRepository(database.DB)
+
+	if err := userMemoryRepo.BackfillStateFromUsers(context.Background()); err != nil {
+		log.Errorf("回填 user_memory_state 失败（继续启动）: %v", err)
+	}
 
 	// 5. 初始化 Service (依赖注入)
 	jwtManager := token.NewJWTManager(cfg.JWT.Secret, cfg.JWT.AccessTokenExpireHours, cfg.JWT.RefreshTokenExpireDays)
@@ -84,7 +94,39 @@ func main() {
 
 	searchService := service.NewSearchService(embeddingClient, es.ESClient, userService, uploadRepo, rerankClient, llmClient, cfg.Segmenter, redisClient) // 注入 Redis Client
 	conversationService := service.NewConversationService(conversationRepo)
-	chatService := service.NewChatService(searchService, llmClient, conversationRepo, cacheService)
+
+	// Memory 模块：多模型 + service + trigger + processor
+	var memoryService service.MemoryService
+	var memoryTrigger *service.MemoryTrigger
+	var memoryProcessor *pipeline.MemoryProcessor
+	if cfg.Memory.Enabled {
+		memFullLLM := llm.NewClient(cfg.Memory.Models.Full)
+		memIncrLLM := llm.NewClient(cfg.Memory.Models.Incremental)
+		memAuditLLM := llm.NewClient(cfg.Memory.Models.Audit)
+		memoryService = service.NewMemoryService(
+			cfg.Memory,
+			conversationMessageRepo,
+			userMemoryRepo,
+			embeddingClient,
+			memFullLLM,
+			memIncrLLM,
+			memAuditLLM,
+			redisClient,
+		)
+		memoryTrigger = service.NewMemoryTrigger(cfg.Memory, userMemoryRepo, conversationMessageRepo)
+		memoryProcessor = pipeline.NewMemoryProcessor(memoryService)
+		kafka.InitMemoryProducer(cfg.Kafka, cfg.Memory.KafkaTopic)
+	}
+
+	// Context 模块：上下文视图 + 压缩
+	var contextService service.ContextService
+	if cfg.Context.Enabled {
+		contextBlockRepo := repository.NewContextBlockRepository(database.DB, redisClient)
+		compressLLM := llm.NewClient(cfg.Context.CompressModel)
+		contextService = service.NewContextService(cfg.Context, contextBlockRepo, compressLLM)
+	}
+
+	chatService := service.NewChatService(searchService, llmClient, conversationRepo, conversationMessageRepo, memoryService, contextService, cacheService)
 
 	// 6. 初始化文件处理管道 (Processor)
 	processor := pipeline.NewProcessor(
@@ -99,6 +141,13 @@ func main() {
 
 	// 7. 启动后台 Kafka 消费者
 	go kafka.StartConsumer(cfg.Kafka, processor)
+
+	if cfg.Memory.Enabled && memoryProcessor != nil {
+		go kafka.StartMemoryConsumer(cfg.Kafka, cfg.Memory.KafkaTopic, memoryProcessor)
+		triggerCtx, cancelTrigger := context.WithCancel(context.Background())
+		defer cancelTrigger()
+		go memoryTrigger.Start(triggerCtx)
+	}
 
 	// 7.1 初始化导入 initfile 目录：模拟真实上传 + 合并（全员可见，归属 admin），已导入则跳过
 	initCtx, cancelInit := context.WithCancel(context.Background())
@@ -179,6 +228,7 @@ func main() {
 		{
 			chatGroup.GET("/websocket-token", handler.NewChatHandler(chatService, userService, jwtManager).GetWebsocketStopToken)
 			chatGroup.GET("/tools", handler.NewChatHandler(chatService, userService, jwtManager).ListTools)
+			chatGroup.GET("/skills", handler.NewChatHandler(chatService, userService, jwtManager).ListSkills)
 		}
 		r.GET("/chat/:token", handler.NewChatHandler(chatService, userService, jwtManager).Handle)
 

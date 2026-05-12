@@ -1,7 +1,26 @@
 /.qoder
 /.idea
-frontend/packages/scripts/bin.ts
+/.claude
 frontend/packages/scripts/bin.ts
 /logs
 /vendor
-/configs
+
+# 配置文件（含 API Key，不入库）
+/configs/config.yaml
+
+# 编译产物 / 二进制
+*.exe
+/bin/
+/server
+/mcp-server
+/mcp-server-http
+
+# 临时 / session 文件
+*-memory.txt
+
+# 数据目录
+/data/
+
+# IDE
+*.DS_Store
+.vscode/
